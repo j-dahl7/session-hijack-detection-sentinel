@@ -234,10 +234,20 @@ if ($Destroy) {
         }
     }
 
-    $existingWorkbooks = Invoke-AzChecked resource list --subscription $subscriptionId `
-        --resource-group $ResourceGroup `
-        --resource-type Microsoft.Insights/workbooks `
-        | ConvertFrom-Json
+    function Get-CleanupWorkbooks {
+        $inventory = Invoke-AzChecked resource list --subscription $subscriptionId `
+            --resource-group $ResourceGroup `
+            --resource-type Microsoft.Insights/workbooks `
+            | ConvertFrom-Json -NoEnumerate
+        if ($inventory -isnot [array]) { throw 'Incomplete workbook inventory. Check ownership manually.' }
+        foreach ($item in $inventory) {
+            if ($item.name -isnot [string] -or [string]::IsNullOrWhiteSpace($item.name)) {
+                throw 'Missing workbook name. Check ownership manually.'
+            }
+            $item
+        }
+    }
+    $existingWorkbooks = @(Get-CleanupWorkbooks)
     $expectedWorkbookId = Get-LabResourceGuid -ResourceKey 'workbook'
     $labWorkbook = $existingWorkbooks | Where-Object { $_.name -eq $expectedWorkbookId } | Select-Object -First 1
     if ($labWorkbook) {
@@ -262,10 +272,18 @@ if ($Destroy) {
 
     foreach ($ownedRule in $ownedRules) {
         if ($PSCmdlet.ShouldProcess($ownedRule.Name, 'Delete owned Sentinel analytics rule')) {
+            $fresh = Get-AllLabAlertRules -WorkspaceId $workspaceId | Where-Object name -eq $ownedRule.Id
+            if (-not $fresh -or $fresh.properties.displayName -ne $ownedRule.Name -or
+                $fresh.properties.description -notlike "*$LabOwnerMarker*") {
+                throw 'Rule ownership changed after review. Cleanup stopped.'
+            }
             Write-Host "  Deleting rule: $($ownedRule.Name)"
             Invoke-AzChecked rest --method DELETE `
                 --url "$workspaceId/providers/Microsoft.SecurityInsights/alertRules/$($ownedRule.Id)?api-version=2024-03-01" `
                 | Out-Null
+            if (Get-AllLabAlertRules -WorkspaceId $workspaceId | Where-Object name -eq $ownedRule.Id) {
+                throw 'Rule deletion is pending or failed. Verify the remaining inventory before retrying.'
+            }
             Write-Host "    Deleted" -ForegroundColor Green
             $confirmed.Add($ownedRule.Name)
         } elseif (-not $WhatIfPreference) {
@@ -274,10 +292,18 @@ if ($Destroy) {
     }
     if ($labWorkbook) {
         if ($PSCmdlet.ShouldProcess($LabWorkbookTitle, 'Delete owned Sentinel workbook')) {
+            $fresh = @(Get-CleanupWorkbooks | Where-Object name -eq $expectedWorkbookId)
+            if ($fresh.Count -ne 1 -or $fresh[0].id -ne $expectedWorkbookResource -or
+                $fresh[0].tags.'hidden-title' -ne $LabWorkbookTitle -or $fresh[0].tags.'nlzt-owner' -ne $LabOwnerMarker) {
+                throw 'Workbook ownership changed after review. Cleanup stopped.'
+            }
             Write-Host "  Deleting workbook: $LabWorkbookTitle"
             Invoke-AzChecked rest --method DELETE `
                 --url "$($labWorkbook.id)?api-version=2022-04-01" `
                 | Out-Null
+            if (Get-CleanupWorkbooks | Where-Object name -eq $expectedWorkbookId) {
+                throw 'Workbook deletion is pending or failed. Verify the remaining inventory before retrying.'
+            }
             Write-Host "    Deleted" -ForegroundColor Green
             $confirmed.Add($LabWorkbookTitle)
         } elseif (-not $WhatIfPreference) {

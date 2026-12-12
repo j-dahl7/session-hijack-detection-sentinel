@@ -22,6 +22,12 @@
 .PARAMETER SkipBurst
     Skip the non-interactive sign-in surge simulation.
 
+.PARAMETER ShowIdentity
+    Display the signed-in user principal name. Leave off for shared terminals.
+
+.PARAMETER ShowPublicIP
+    Contact api.ipify.org and display the public IP. Off by default.
+
 .EXAMPLE
     ./Test-SessionHijack.ps1 -TenantId "<tenant-id>"
 #>
@@ -36,7 +42,10 @@ param(
     [int]$BurstCount = 30,
 
     [Parameter()]
-    [switch]$SkipBurst
+    [switch]$SkipBurst,
+
+    [switch]$ShowIdentity,
+    [switch]$ShowPublicIP
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,6 +114,9 @@ function Invoke-GraphCheck {
     }
     $summary = ($counts.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
     Write-Host "$Label planned=$Count $summary"
+    if ($counts.Throttled -or $counts.Authorization) {
+        throw "$Label stopped after throttling or authorization failure. No further requests will be sent."
+    }
     if (-not $counts.Success) { throw "$Label failed with zero successful Graph requests." }
 }
 
@@ -127,21 +139,25 @@ Write-Host "[3/5] Scenario: Token Use from Current IP" -ForegroundColor Yellow
 Write-Host "  Actual token issuance or refresh may record your current source IP."
 Write-Host "  A genuinely new IP can then contribute evidence for Rule 1.`n"
 
-try {
-    $myIP = (Invoke-RestMethod -Uri "https://api.ipify.org?format=json" -ErrorAction Stop).ip
-    Write-Host "  Current public IP: $myIP" -ForegroundColor DarkGray
-} catch {
-    Write-Host "  Could not determine public IP" -ForegroundColor Yellow
+if ($ShowPublicIP) {
+    try {
+        $myIP = (Invoke-RestMethod -Uri "https://api.ipify.org?format=json" -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop).ip
+        Write-Host "  Current public IP: $([ipaddress]$myIP)" -ForegroundColor DarkGray
+    } catch {
+        Write-Host "  Could not determine public IP" -ForegroundColor Yellow
+    }
 }
 
-try {
-    $meInfo = Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/me?`$select=displayName,userPrincipalName" `
-        -Headers $headers -ErrorAction Stop
-    if ($meInfo) {
-        Write-Host "  Signed in as: $($meInfo.userPrincipalName)" -ForegroundColor DarkGray
+if ($ShowIdentity) {
+    try {
+        $meInfo = Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/me?`$select=userPrincipalName" `
+            -Headers $headers -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
+        if ($meInfo) {
+            Write-Host "  Signed in as: $($meInfo.userPrincipalName)" -ForegroundColor DarkGray
+        }
+    } catch {
+        Write-Warning 'Optional identity lookup failed. Check Graph availability or throttling before retrying.'
     }
-} catch {
-    Write-Warning 'Optional identity lookup failed; earlier request outcomes are unchanged. Check Graph availability or throttling before retrying.'
 }
 Write-Host ""
 

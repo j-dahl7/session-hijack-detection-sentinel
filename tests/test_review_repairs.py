@@ -31,11 +31,14 @@ function global:az {
     }
     if ($request -match '^monitor log-analytics query') { return '[]' }
     if ($request -match '--method GET' -and $request -match 'alertRules') {
-        if ($env:REPAIR_CASE -in 'legacy_owned','legacy_preview') {
+        if ($env:REPAIR_CASE -like 'legacy_*') {
+            if ($global:Deleted -and $env:REPAIR_CASE -ne 'legacy_pending') { return '{"value":[]}' }
+            $global:Reads++
             $name = 'LAB - CAE Revocation Followed by New Location Auth'
             $owner = 'nine-lives-zero-trust:session-hijack-detection-sentinel'
             $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$testWorkspace|$owner|rule:$name"))
             $id = [guid]::new([byte[]]$hash[0..15]).ToString()
+            if ($global:Reads -gt 1 -and $env:REPAIR_CASE -eq 'legacy_drift') { $owner = 'changed' }
             return (@{value=@(@{name=$id;properties=@{displayName=$name;description="[Owner: $owner]"}})} | ConvertTo-Json -Depth 10)
         }
         return '{"value":[]}'
@@ -46,7 +49,7 @@ function global:az {
         }
         return '[]'
     }
-    if ($request -match '--method DELETE') { return }
+    if ($request -match '--method DELETE') { $global:Deleted=$true; return }
     if ($request -match '--method PUT') {
         $file = $args[[Array]::IndexOf($args,'--body')+1].Substring(1)
         $body = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -Depth 100
@@ -59,7 +62,7 @@ function global:az {
 }
 $failure=$null; $output=''
 try {
-    if ($env:REPAIR_CASE -in 'legacy_owned','legacy_preview') {
+    if ($env:REPAIR_CASE -like 'legacy_*') {
         $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy -WhatIf:($env:REPAIR_CASE -eq 'legacy_preview') 3>&1 6>&1 | Out-String
     } else {
         $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law 3>&1 6>&1 | Out-String
@@ -115,6 +118,13 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertIsNone(result['error'],result)
         self.assertEqual(sum('--method DELETE' in x for x in result['calls']),1)
 
+    def test_cleanup_stops_on_drift_or_unconfirmed_deletion(self):
+        for case, message, writes in [('legacy_drift','ownership changed',0), ('legacy_pending','pending',1)]:
+            result = self.run_case(case)
+            self.assertIn(message, result['error'])
+            self.assertEqual(sum('--method DELETE' in x for x in result['calls']), writes)
+            self.assertNotIn('Lab resources destroyed', result['output'])
+
     def test_legacy_cleanup_preview_prints_verified_scope(self):
         result=self.run_case("legacy_preview")
         self.assertIsNone(result["error"])
@@ -149,6 +159,35 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertIn('Throttled=0', result.stdout)
         self.assertNotRegex(result.stdout+result.stderr, 'private-|Simulation Complete')
 
+    def test_helper_stops_after_an_earlier_success_and_keeps_lookups_private(self):
+        script = r"""
+        $global:Count = 0
+        function global:az { 'mock' }
+        function global:Start-Sleep {}
+        function global:Invoke-RestMethod {
+            param($Uri)
+            $global:Count++
+            if ($Uri -match 'ipify') { Write-Host 'unexpected lookup' }
+            if ($global:Count -eq 2 -and $env:STOP_CODE) {
+                $err = [Exception]::new('test-only')
+                $err | Add-Member Response @{StatusCode=[int]$env:STOP_CODE}
+                throw $err
+            }
+            return @{userPrincipalName='example@example.invalid'}
+        }
+        try {
+            & (Join-Path $env:LAB_ROOT 'scripts/Test-SessionHijack.ps1') -SkipBurst:(!$env:STOP_CODE)
+        } catch { Write-Host $_.Exception.Message }
+        Write-Host "Calls=$global:Count"
+        """
+        for code in ('', '401', '403', '429'):
+            result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', script],
+                env={**os.environ, 'LAB_ROOT':str(ROOT), 'STOP_CODE':code},
+                capture_output=True, text=True, timeout=30, check=True)
+            self.assertIn('Calls=2' if code else 'Calls=5', result.stdout)
+            self.assertIn('No further requests' if code else 'Simulation Complete', result.stdout)
+            self.assertNotRegex(result.stdout+result.stderr, 'example.invalid|unexpected lookup|test-only')
+
     def test_missing_query_extension_fails_before_writes(self):
         result=self.run_case('missing_extension')
         self.assertIn('az extension add --name log-analytics',result['error'])
@@ -165,7 +204,7 @@ class ReviewRepairTests(unittest.TestCase):
             if ($Uri -match 'ipify') { return @{ip='192.0.2.1'} }
             return @{displayName='Offline Test';userPrincipalName='test@example.invalid'}
         }
-        & (Join-Path $env:LAB_ROOT 'scripts/Test-SessionHijack.ps1') -SkipBurst 3>&1 6>&1 | Out-String
+        & (Join-Path $env:LAB_ROOT 'scripts/Test-SessionHijack.ps1') -SkipBurst -ShowIdentity 3>&1 6>&1 | Out-String
         '''
         result=subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',script],
             env={**os.environ,'LAB_ROOT':str(ROOT)},capture_output=True,text=True,timeout=30)

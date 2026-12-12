@@ -26,7 +26,8 @@ class SessionHijackScriptContractTests(unittest.TestCase):
         self.assertIn("ConvertTo-Json -Depth 100 -Compress", self.deploy_source)
 
     def test_helper_uses_placeholder_tenant_and_truthful_detection_claims(self):
-        self.assertNotIn("e24be7b2-dbc8-47ef-8071-593408b48c9e", self.test_source)
+        # Match the shape without committing a real tenant identifier.
+        self.assertNotRegex(self.test_source, r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
         self.assertIn('-TenantId "<tenant-id>"', self.test_source)
         self.assertIn("cached-token requests may not create new entra refresh events", self.test_source.lower())
         self.assertIn("not guaranteed", self.test_source)
