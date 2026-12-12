@@ -99,17 +99,18 @@ let BaselinePeriod = 7d;
 let DetectionWindow = 1h;
 let SpikeMultiplier = 3;
 let MinAbsoluteThreshold = 20;
+let BaselineHours = (BaselinePeriod - DetectionWindow) / 1h;
 let Baseline = AADNonInteractiveUserSignInLogs
     | where TimeGenerated between (ago(BaselinePeriod) .. ago(DetectionWindow))
     | where ResultType == "0"
 | where isnotempty(UserId)
-    | summarize BaselineHourlyAvg = count() / (24.0 * 7) by UserId;
+    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId;
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(DetectionWindow)
 | where ResultType == "0"
 | where isnotempty(UserId)
 | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId, UserPrincipalName
+| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId
 | join kind=inner (Baseline) on UserId
 | where CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold
 | extend SpikeRatio = round(CurrentCount / BaselineHourlyAvg, 1)

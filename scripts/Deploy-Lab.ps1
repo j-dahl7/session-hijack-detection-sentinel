@@ -69,6 +69,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$confirmed = [Collections.Generic.List[string]]::new()
+$declined = [Collections.Generic.List[string]]::new()
+function Assert-CompleteSentinelChanges {
+    param([string]$Operation)
+    if ($WhatIfPreference) { return }
+    Write-Host "$Operation confirmed ($($confirmed.Count)) $($confirmed -join ', ')"
+    if ($declined.Count) {
+        $effect = if ($Operation -eq 'Cleanup') { 'still present' } else { 'unchanged' }
+        throw "Partial $Operation. Skipped ($($declined.Count)), $effect - $($declined -join ', '). Inspect these resources before rerunning."
+    }
+}
+
 $PSNativeCommandUseErrorActionPreference = $true
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LabRoot = Split-Path -Parent $ScriptDir
@@ -222,7 +234,7 @@ if ($Destroy) {
         }
     }
 
-    $existingWorkbooks = Invoke-AzChecked resource list `
+    $existingWorkbooks = Invoke-AzChecked resource list --subscription $subscriptionId `
         --resource-group $ResourceGroup `
         --resource-type Microsoft.Insights/workbooks `
         | ConvertFrom-Json
@@ -236,7 +248,18 @@ if ($Destroy) {
         }
     }
 
-    # Finish all ownership checks before the first deletion.
+    # Display the complete verified scope before prompting, including legacy IDs.
+    Write-Host "Subscription $subscriptionId | Workspace $workspaceId"
+    Write-Host "Verified ownership marker $LabOwnerMarker"
+    foreach ($ownedRule in $ownedRules) {
+        Write-Host "Rule $($ownedRule.Id) | $($ownedRule.Name) | ownership verified"
+    }
+    if ($labWorkbook) {
+        $expectedWorkbookResource = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Insights/workbooks/$expectedWorkbookId"
+        if ($labWorkbook.id -ne $expectedWorkbookResource) { throw 'Refusing to delete workbook outside verified scope.' }
+        Write-Host "Workbook $expectedWorkbookId | $LabWorkbookTitle | ownership verified"
+    }
+
     foreach ($ownedRule in $ownedRules) {
         if ($PSCmdlet.ShouldProcess($ownedRule.Name, 'Delete owned Sentinel analytics rule')) {
             Write-Host "  Deleting rule: $($ownedRule.Name)"
@@ -244,6 +267,9 @@ if ($Destroy) {
                 --url "$workspaceId/providers/Microsoft.SecurityInsights/alertRules/$($ownedRule.Id)?api-version=2024-03-01" `
                 | Out-Null
             Write-Host "    Deleted" -ForegroundColor Green
+            $confirmed.Add($ownedRule.Name)
+        } elseif (-not $WhatIfPreference) {
+            $declined.Add($ownedRule.Name)
         }
     }
     if ($labWorkbook) {
@@ -253,9 +279,13 @@ if ($Destroy) {
                 --url "$($labWorkbook.id)?api-version=2022-04-01" `
                 | Out-Null
             Write-Host "    Deleted" -ForegroundColor Green
+            $confirmed.Add($LabWorkbookTitle)
+        } elseif (-not $WhatIfPreference) {
+            $declined.Add($LabWorkbookTitle)
         }
     }
 
+    Assert-CompleteSentinelChanges -Operation 'Cleanup'
     if ($WhatIfPreference) {
         Write-Host "`nCleanup preview complete; no resources were deleted." -ForegroundColor Yellow
     }
@@ -422,24 +452,25 @@ AADNonInteractiveUserSignInLogs
     },
     @{
         displayName = "LAB - Anomalous Non-Interactive Sign-in Surge"
-        description = "Detects a 3x spike in non-interactive sign-in volume vs 7-day baseline. Infostealers replaying cookies across M365 services create burst token renewal patterns."
+        description = "Requires over 20 successful non-interactive sign-ins and more than three times the hourly average over the preceding 167 hours. Requires prior history."
         severity    = "Medium"
         query       = @"
 let BaselinePeriod = 7d;
 let DetectionWindow = 1h;
 let SpikeMultiplier = 3;
 let MinAbsoluteThreshold = 20;
+let BaselineHours = (BaselinePeriod - DetectionWindow) / 1h;
 let Baseline = AADNonInteractiveUserSignInLogs
     | where TimeGenerated between (ago(BaselinePeriod) .. ago(DetectionWindow))
     | where ResultType == "0"
 | where isnotempty(UserId)
-    | summarize BaselineHourlyAvg = count() / (24.0 * 7) by UserId;
+    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId;
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(DetectionWindow)
 | where ResultType == "0"
 | where isnotempty(UserId)
 | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId, UserPrincipalName
+| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId
 | join kind=inner (Baseline) on UserId
 | where CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold
 | extend SpikeRatio = round(CurrentCount / BaselineHourlyAvg, 1)
@@ -535,7 +566,7 @@ $workbookContent = $workbookDefinition | ConvertTo-Json -Depth 100 -Compress
 $workbookDisplayName = $LabWorkbookTitle
 $workbookId = Get-LabResourceGuid -ResourceKey 'workbook'
 $allWorkbooks = @(
-    Invoke-AzChecked resource list `
+    Invoke-AzChecked resource list --subscription $subscriptionId `
         --resource-group $ResourceGroup `
         --resource-type Microsoft.Insights/workbooks `
         | ConvertFrom-Json
@@ -615,7 +646,7 @@ foreach ($state in $ruleStates) {
 
     $ruleAction = if ($existingById) { "Updated" } else { "Created" }
     if ($PSCmdlet.ShouldProcess($rule.displayName, "$ruleAction Sentinel analytics rule ($ruleStateWord)")) {
-        $bodyFile = New-TemporaryFile
+        $bodyFile = New-TemporaryFile -Confirm:$false
         try {
             [System.IO.File]::WriteAllText($bodyFile.FullName, $ruleBody, [System.Text.Encoding]::UTF8)
             $result = Invoke-AzChecked rest --method PUT `
@@ -633,8 +664,11 @@ foreach ($state in $ruleStates) {
             Write-Host "    ${ruleAction}: $($result.name) ($ruleStateWord)" -ForegroundColor Green
         }
         finally {
-            Remove-Item $bodyFile.FullName -Force -ErrorAction SilentlyContinue
+            Remove-Item $bodyFile.FullName -Confirm:$false -Force -ErrorAction SilentlyContinue
         }
+        $confirmed.Add($rule.displayName)
+    } elseif (-not $WhatIfPreference) {
+        $declined.Add($rule.displayName)
     }
 }
 
@@ -646,7 +680,7 @@ Write-Host "  $LabRoot/detection/hunting-queries.kql" -ForegroundColor DarkGray
 Write-Host "`n[5/7] Deploying Sentinel workbook..." -ForegroundColor Yellow
 
 if ($PSCmdlet.ShouldProcess($workbookDisplayName, "$workbookAction Sentinel workbook")) {
-    $bodyFile = New-TemporaryFile
+    $bodyFile = New-TemporaryFile -Confirm:$false
     try {
         [System.IO.File]::WriteAllText($bodyFile.FullName, $workbookBody, [System.Text.Encoding]::UTF8)
         $wbResult = Invoke-AzChecked rest --method PUT `
@@ -660,9 +694,14 @@ if ($PSCmdlet.ShouldProcess($workbookDisplayName, "$workbookAction Sentinel work
         Write-Host "  Workbook $($workbookAction.ToLower()): $($wbResult.properties.displayName)" -ForegroundColor Green
     }
     finally {
-        Remove-Item $bodyFile.FullName -Force -ErrorAction SilentlyContinue
+        Remove-Item $bodyFile.FullName -Confirm:$false -Force -ErrorAction SilentlyContinue
     }
+    $confirmed.Add($LabWorkbookTitle)
+} elseif (-not $WhatIfPreference) {
+    $declined.Add($LabWorkbookTitle)
 }
+
+Assert-CompleteSentinelChanges -Operation 'Deployment'
 
 # --- [6/7] Simulation ---
 Write-Host "`n[6/7] Session hijacking simulation..." -ForegroundColor Yellow

@@ -32,6 +32,7 @@ param(
     [string]$TenantId,
 
     [Parameter()]
+    [ValidateRange(1, 60)]
     [int]$BurstCount = 30,
 
     [Parameter()]
@@ -52,12 +53,13 @@ Write-Host "  Calling Graph API /me with different User-Agent headers..."
 Write-Host "  This validates request handling. These headers are not guaranteed"
 Write-Host "  to become Entra DeviceDetail fingerprints or trigger Rule 4.`n"
 
+$global:LASTEXITCODE = 0
 if ($TenantId) {
     $token = az account get-access-token --resource https://graph.microsoft.com --tenant $TenantId --query accessToken -o tsv 2>$null
 } else {
     $token = az account get-access-token --resource https://graph.microsoft.com --query accessToken -o tsv 2>$null
 }
-if (-not $token) {
+if ($LASTEXITCODE -ne 0 -or -not $token) {
     Write-Error "Failed to get Graph API token. Run 'az login' first (add -TenantId if targeting a specific tenant)."
 }
 
@@ -80,23 +82,33 @@ $graphEndpoints = @(
 )
 
 $headers = @{ Authorization = "Bearer $token" }
-$successCount = 0
-
-foreach ($ua in $userAgents) {
-    $endpoint = $graphEndpoints[$successCount % $graphEndpoints.Count]
-    try {
-        $response = Invoke-RestMethod -Uri $endpoint `
-            -Headers ($headers + @{ 'User-Agent' = $ua }) `
-            -Method GET -ErrorAction Stop
-        $successCount++
-        $shortUA = $ua.Substring(0, [Math]::Min(60, $ua.Length))
-        Write-Host "  [$successCount/$($userAgents.Count)] $shortUA..." -ForegroundColor Green
-    } catch {
-        Write-Host "  Warning: $($_.Exception.Message)" -ForegroundColor Yellow
+function Invoke-GraphCheck {
+    param([string]$Label, [int]$Count, [int]$DelayMs, [switch]$VaryHeaders)
+    $counts = [ordered]@{ Success=0; Throttled=0; Authorization=0; OtherHttp=0; Transport=0 }
+    for ($i = 0; $i -lt $Count; $i++) {
+        $endpoint = $graphEndpoints[$i % $graphEndpoints.Count]
+        $requestHeaders = $headers
+        if ($VaryHeaders) { $requestHeaders = $headers + @{ 'User-Agent' = $userAgents[$i] } }
+        try {
+            $null = Invoke-RestMethod -Uri $endpoint -Headers $requestHeaders -Method GET -TimeoutSec 15 -MaximumRedirection 0 -ErrorAction Stop
+            $counts.Success++
+        } catch {
+            # Never include request headers or error bodies in diagnostics.
+            $status = [int]$_.Exception.Response.StatusCode
+            if ($status -eq 429) { $counts.Throttled++ }
+            elseif ($status -in 401,403) { $counts.Authorization++ }
+            elseif ($status) { $counts.OtherHttp++ }
+            else { $counts.Transport++ }
+            if ($status -in 401,403,429) { break }
+        }
+        Start-Sleep -Milliseconds $DelayMs
     }
-    Start-Sleep -Milliseconds 500
+    $summary = ($counts.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+    Write-Host "$Label planned=$Count $summary"
+    if (-not $counts.Success) { throw "$Label failed with zero successful Graph requests." }
 }
-Write-Host "  Generated $successCount calls with $($userAgents.Count) distinct User-Agents`n"
+
+Invoke-GraphCheck -Label 'Header checks' -Count $userAgents.Count -DelayMs 500 -VaryHeaders
 
 # --- Scenario 2: Burst Non-Interactive Calls ---
 if (-not $SkipBurst) {
@@ -105,24 +117,7 @@ if (-not $SkipBurst) {
     Write-Host "  Cached-token requests may not create new Entra refresh events, so this"
     Write-Host "  does not deterministically trigger Rule 3.`n"
 
-    $burstSuccess = 0
-    for ($i = 1; $i -le $BurstCount; $i++) {
-        $endpoint = $graphEndpoints[($i - 1) % $graphEndpoints.Count]
-        try {
-            Invoke-RestMethod -Uri $endpoint -Headers $headers -Method GET -ErrorAction Stop | Out-Null
-            $burstSuccess++
-            if ($i % 10 -eq 0) {
-                Write-Host "  Progress: $i/$BurstCount" -ForegroundColor DarkGray
-            }
-        } catch {
-            # Graph API rate limiting — expected at high volume
-            if ($i % 10 -eq 0) {
-                Write-Host "  Progress: $i/$BurstCount (some throttled)" -ForegroundColor Yellow
-            }
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    Write-Host "  Generated $burstSuccess/$BurstCount burst calls`n"
+    Invoke-GraphCheck -Label 'Burst' -Count $BurstCount -DelayMs 200
 } else {
     Write-Host "[2/5] Skipping burst simulation (-SkipBurst)`n" -ForegroundColor DarkGray
 }
@@ -153,17 +148,9 @@ Write-Host ""
 # --- Scenario 4: Impossible Travel (Manual) ---
 Write-Host "[4/5] Scenario: Impossible Travel (Manual Steps Required)" -ForegroundColor Yellow
 Write-Host "  This scenario cannot be automated from a single machine."
-Write-Host "  To trigger Rule 2 (Impossible Travel on Token Refresh):`n"
-Write-Host "  Option A: VPN-based" -ForegroundColor White
-Write-Host "    1. Run this script from your current location"
-Write-Host "    2. Connect to a VPN in a different country"
-Write-Host "    3. Run: az account get-access-token --resource https://graph.microsoft.com"
-Write-Host "    4. Make a Graph API call from the VPN IP`n"
-Write-Host "  Option B: Azure Cloud Shell" -ForegroundColor White
-Write-Host "    1. Run this script locally"
-Write-Host "    2. Open Azure Cloud Shell (portal.azure.com)"
-Write-Host "    3. Run: az rest --method GET --url https://graph.microsoft.com/v1.0/me"
-Write-Host "    4. Cloud Shell runs from Azure datacenter IP -> different geo`n"
+Write-Host "  Review approved lab sign-in records with usable timestamps and locations."
+Write-Host "  Validate the expected distance and speed in Rule 2 against synthetic data."
+Write-Host "  Keep access tokens out of the terminal, screenshots and transcripts."
 
 # --- Scenario 5: Revoked Grant Followed by New-IP Authentication (Manual) ---
 Write-Host "[5/5] Scenario: Revoked Grant Followed by New-IP Authentication (Manual)" -ForegroundColor Yellow
@@ -192,8 +179,8 @@ Write-Host "  Enable them with Deploy-Lab.ps1 -EnableRules before expecting aler
 Write-Host ""
 Write-Host "Detection expectations (dependent on enabled rules and actual sign-in telemetry):" -ForegroundColor Yellow
 Write-Host "  Rule 1 (Token Replay):     If current IP is new for your account"
-Write-Host "  Rule 3 (Surge):            Requires real token-refresh volume above baseline"
+Write-Host "  Rule 3 (Surge):            Requires non-interactive sign-in volume above baseline"
 Write-Host "  Rule 4 (Fingerprint):      Requires real DeviceDetail fingerprint diversity"
-Write-Host "  Rule 2 (Impossible Travel): Only with manual VPN/Cloud Shell step"
+Write-Host "  Rule 2 (Impossible Travel): Requires sign-in locations and times meeting Rule 2"
 Write-Host "  Rule 5 (Revoked Grant):    Requires 50173 then same-UserId success from another IP"
 Write-Host ""
