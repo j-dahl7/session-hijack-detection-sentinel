@@ -18,6 +18,14 @@ foreach ($query in $queries) {
         $diagnostics | Select-Object Code, Severity, Message | Format-Table
         throw 'A deployed rule failed offline KQL semantic analysis.'
     }
+    if ($query.Groups[1].Value.Contains('let SpikeMultiplier')) {
+        foreach ($expected in @(@('HasBaseline','bool'), @('SpikeRatio','real'), @('TimeGenerated','datetime'))) {
+            $column = @($code.ResultType.Columns | Where-Object Name -eq $expected[0])
+            if ($column.Count -ne 1 -or $column[0].Type.Name -ne $expected[1]) {
+                throw "Unexpected surge result column $($expected[0])."
+            }
+        }
+    }
     if ('UserId' -notin $code.ResultType.Columns.Name) { throw 'An account entity mapping references a missing result column.' }
 }
 Write-Host 'PASS: all five deployed rules parse and bind, including Account entity columns. No tenant query was run.'

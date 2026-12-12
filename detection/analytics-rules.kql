@@ -6,7 +6,7 @@
 
 // -----------------------------------------------------------------------------
 // RULE 1: Token Replay from New Device or IP
-// Severity: High
+// Severity: Medium
 // MITRE: T1539 (Steal Web Session Cookie), T1550.001 (Application Access Token)
 // Description: Detects non-interactive sign-ins (token refreshes) arriving from
 //   a device+IP combination never previously observed for that user within the
@@ -45,7 +45,7 @@ AADNonInteractiveUserSignInLogs
 | extend IsUnfamiliar = isnull(Known)
 | summarize LatestEvidence = maxif(ArrivalTime, IsUnfamiliar), UnfamiliarEvents = countif(IsUnfamiliar), NewIPCount = dcountif(IPAddress, IsUnfamiliar), IPs = make_set_if(IPAddress, IsUnfamiliar, 10), Apps = make_set_if(AppDisplayName, IsUnfamiliar, 10), OS_Set = make_set_if(OS, IsUnfamiliar, 5), Browser_Set = make_set_if(Browser, IsUnfamiliar, 5), EventCount = count() by UserId, UserPrincipalName, bin(TimeGenerated, 1h)
 | where UnfamiliarEvents >= MinUnfamiliarEvents
-| where LatestEvidence > ago(1h)
+| where LatestEvidence > ago(2h)
 | project TimeGenerated, UserId, UserPrincipalName, UnfamiliarEvents, NewIPCount, IPs, Apps, OS_Set, Browser_Set, EventCount
 
 // -----------------------------------------------------------------------------
@@ -76,7 +76,7 @@ AADNonInteractiveUserSignInLogs
 | sort by UserId asc, TimeGenerated asc
 | extend PrevLat = prev(Lat, 1), PrevLon = prev(Lon, 1), PrevTime = prev(TimeGenerated, 1), PrevUser = prev(UserId, 1), PrevArrivalTime = prev(ArrivalTime, 1), PrevCity = prev(City, 1), PrevCountry = prev(Country, 1)
 | where UserId == PrevUser
-| where max_of(ArrivalTime, PrevArrivalTime) > ago(1h)
+| where max_of(ArrivalTime, PrevArrivalTime) > ago(2h)
 | extend TimeDeltaHours = (TimeGenerated - PrevTime) / 1h
 | where TimeDeltaHours >= 0
 | extend DistanceKm = geo_distance_2points(Lon, Lat, PrevLon, PrevLat) / 1000.0
@@ -90,7 +90,7 @@ AADNonInteractiveUserSignInLogs
 // Severity: Medium
 // MITRE: T1539 (Steal Web Session Cookie), T1550.001 (Application Access Token)
 // Description: Detects a spike in non-interactive sign-in volume for a user
-//   compared to their 7-day personal baseline. When an infostealer replays
+//   compared with 167 hours of prior history. Missing history is marked explicitly. When an infostealer replays
 //   stolen cookies across multiple services (Outlook, Teams, SharePoint,
 //   OneDrive), it generates a burst of background token renewals that exceeds
 //   the user's normal rhythm.
@@ -100,22 +100,34 @@ let DetectionWindow = 1h;
 let SpikeMultiplier = 3;
 let MinAbsoluteThreshold = 20;
 let BaselineHours = (BaselinePeriod - DetectionWindow) / 1h;
+// Revisit one-hour windows ending every 30 minutes over the last two hours.
+// Each window excludes its starting instant and includes its ending instant.
+let Candidates = materialize(
+    AADNonInteractiveUserSignInLogs
+    | where TimeGenerated > ago(3h) and TimeGenerated <= now()
+    | where ResultType == "0" and isnotempty(UserId)
+    | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
+    | extend WindowEnd = range(ago(2h), now(), 30m)
+    | mv-expand WindowEnd to typeof(datetime)
+    | where TimeGenerated > WindowEnd - DetectionWindow and TimeGenerated <= WindowEnd
+    | summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId, WindowEnd
+    | where LatestEvidence > ago(2h) and CurrentCount > MinAbsoluteThreshold
+);
+// Eight days of source data cover a full seven-day span for every older window.
 let Baseline = AADNonInteractiveUserSignInLogs
-    | where TimeGenerated between (ago(BaselinePeriod) .. ago(DetectionWindow))
-    | where ResultType == "0"
-| where isnotempty(UserId)
-    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId;
-AADNonInteractiveUserSignInLogs
-| where TimeGenerated > ago(DetectionWindow)
-| where ResultType == "0"
-| where isnotempty(UserId)
-| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId
-| join kind=inner (Baseline) on UserId
+    | where TimeGenerated > ago(8d)
+    | where ResultType == "0" and isnotempty(UserId)
+    | project UserId, TimeGenerated
+    | join kind=inner (Candidates | project UserId, WindowEnd) on UserId
+    | where TimeGenerated > WindowEnd - BaselinePeriod and TimeGenerated <= WindowEnd - DetectionWindow
+    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId, WindowEnd;
+Candidates
+| join kind=leftouter (Baseline) on UserId, WindowEnd
+| extend HasBaseline = isnotnull(BaselineHourlyAvg), BaselineHourlyAvg = coalesce(BaselineHourlyAvg, 0.0)
 | where CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold
-| extend SpikeRatio = round(CurrentCount / BaselineHourlyAvg, 1)
-| where LatestEvidence > ago(1h)
-| project TimeGenerated = now(), UserId, UserPrincipalName, CurrentCount, BaselineHourlyAvg = round(BaselineHourlyAvg, 1), SpikeRatio, DistinctApps, Apps, DistinctIPs, IPs
+| extend SpikeRatio = iff(HasBaseline, round(CurrentCount / BaselineHourlyAvg, 1), real(null))
+| summarize arg_max(WindowEnd, *) by UserId
+| project TimeGenerated = WindowEnd, UserId, UserPrincipalName, CurrentCount, HasBaseline, BaselineHourlyAvg = round(BaselineHourlyAvg, 1), SpikeRatio, DistinctApps, Apps, DistinctIPs, IPs
 
 // -----------------------------------------------------------------------------
 // RULE 4: Browser or OS Mismatch in Same Session
@@ -123,7 +135,7 @@ AADNonInteractiveUserSignInLogs
 // MITRE: T1539 (Steal Web Session Cookie), T1550.001 (Application Access Token)
 // Description: Detects when the same recorded Entra session has non-interactive
 //   sign-ins with 3+ different user agent fingerprints (browser + OS) within
-//   the same fixed 4-hour bucket. Rows without a SessionId are excluded rather
+//   a rolling four-hour window. Rows without a SessionId are excluded rather
 //   than being treated as evidence about one session. Most sessions have 1-2
 //   device/browser combinations. When an infostealer
 //   replays tokens, the DeviceDetail often differs from the victim's original
@@ -131,24 +143,43 @@ AADNonInteractiveUserSignInLogs
 // -----------------------------------------------------------------------------
 let FingerprintThreshold = 3;
 let TimeWindowHours = 4h;
-AADNonInteractiveUserSignInLogs
-| where TimeGenerated > ago(1d)
-| where ResultType == "0"
-| where isnotempty(UserId)
-| where isnotempty(UserPrincipalName) and isnotempty(SessionId)
-| extend OS = tostring(parse_json(DeviceDetail).operatingSystem)
-| extend Browser = tostring(parse_json(DeviceDetail).browser)
-| where isnotempty(OS) and isnotempty(Browser)
-| extend Fingerprint = strcat(OS, "|", Browser)
-| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), DistinctFingerprints = dcount(Fingerprint), Fingerprints = make_set(Fingerprint, 10), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10), Apps = make_set(AppDisplayName, 10), EventCount = count() by UserId, UserPrincipalName, SessionId, bin(TimeGenerated, TimeWindowHours)
+let SessionRows = AADNonInteractiveUserSignInLogs
+    | where TimeGenerated > ago(1d) and TimeGenerated <= now()
+    | where ResultType == "0"
+    | where isnotempty(UserId)
+    | where isnotempty(UserPrincipalName) and isnotempty(SessionId)
+    | extend OS = tostring(parse_json(DeviceDetail).operatingSystem)
+    | extend Browser = tostring(parse_json(DeviceDetail).browser)
+    | where isnotempty(OS) and isnotempty(Browser)
+    | extend Fingerprint = strcat(OS, "|", Browser)
+    | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
+    | project TimeGenerated, UserId, UserPrincipalName, SessionId, Fingerprint, IPAddress, AppDisplayName, ArrivalTime;
+// Restrict the rolling comparison to active sessions that can meet the threshold.
+let ActiveSessions = SessionRows
+    | summarize LastArrival = max(ArrivalTime), FingerprintCount = dcount(Fingerprint) by UserId, SessionId
+    | where LastArrival > ago(2h) and FingerprintCount >= FingerprintThreshold;
+let Candidates = materialize(SessionRows | join kind=leftsemi (ActiveSessions) on UserId, SessionId);
+// A distinct end per timestamp avoids repeating tied anchors. Each event
+// belongs only to its own or the next four-hour bucket of possible ends.
+let Ends = Candidates
+    | distinct UserId, SessionId, WindowEnd = TimeGenerated
+    | extend Bucket = bin(WindowEnd, TimeWindowHours);
+Ends
+| join kind=inner (
+    Candidates
+    | extend Bucket = pack_array(bin(TimeGenerated, TimeWindowHours), bin(TimeGenerated, TimeWindowHours) + TimeWindowHours)
+    | mv-expand Bucket to typeof(datetime)
+) on UserId, SessionId, Bucket
+| where TimeGenerated > WindowEnd - TimeWindowHours and TimeGenerated <= WindowEnd
+| summarize LatestEvidence = max(ArrivalTime), UserPrincipalName = take_any(UserPrincipalName), DistinctFingerprints = dcount(Fingerprint), Fingerprints = make_set(Fingerprint, 10), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10), Apps = make_set(AppDisplayName, 10), EventCount = count() by UserId, SessionId, WindowEnd
 | where DistinctFingerprints >= FingerprintThreshold
-| where LatestEvidence > ago(1h)
-| project TimeGenerated, UserId, UserPrincipalName, SessionId, DistinctFingerprints, Fingerprints, DistinctIPs, IPs, Apps, EventCount
+| where LatestEvidence > ago(2h)
+| summarize arg_max(WindowEnd, *) by UserId, SessionId
+| project TimeGenerated = WindowEnd, UserId, UserPrincipalName, SessionId, DistinctFingerprints, Fingerprints, DistinctIPs, IPs, Apps, EventCount
 
 // -----------------------------------------------------------------------------
 // RULE 5: Revoked Grant Followed by New-IP Authentication
-// Severity: High
+// Severity: Medium
 // MITRE: T1539 (Steal Web Session Cookie), T1550.001 (Application Access Token)
 // Description: Detects a Microsoft Entra 50173 failure (the presented grant
 //   expired because it was revoked) followed by a successful authentication for
@@ -177,5 +208,5 @@ RevokedGrants
 | join kind=inner (SuccessfulAuth) on UserId
 | where AuthTime > RevocationTime and AuthTime <= RevocationTime + CorrelationWindow
 | where RevokedIP != AuthIP
-| where max_of(RevocationArrival, AuthArrival) > ago(1h)
+| where max_of(RevocationArrival, AuthArrival) > ago(2h)
 | project TimeGenerated = RevocationTime, RevocationTime, AuthTime, UserId, UserPrincipalName = coalesce(AuthUPN, RevokedUPN), RevokedIP, AuthIP, AppDisplayName, RevocationTable, AuthTable, TimeDelta = AuthTime - RevocationTime
