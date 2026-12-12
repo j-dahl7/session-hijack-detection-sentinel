@@ -5,7 +5,7 @@
 
 // -----------------------------------------------------------------------------
 // HUNT 1: Users with Most Distinct IPs in Non-Interactive Sign-Ins
-// Purpose: Identify users whose background token refreshes span an abnormal
+// Purpose: Identify users whose non-interactive sign-ins span an abnormal
 //   number of distinct IP addresses. High IP diversity in non-interactive auth
 //   is a strong indicator of token distribution to multiple attacker nodes.
 // Lookback: 30 days
@@ -13,19 +13,21 @@
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(30d)
 | where ResultType == "0"
+| where isnotempty(UserId)
 | summarize
+    UserNames = make_set(UserPrincipalName, 10),
     DistinctIPs = dcount(IPAddress),
     IPs = make_set(IPAddress, 25),
     DistinctCountries = dcount(Location),
     Countries = make_set(Location, 15),
     DistinctApps = dcount(AppDisplayName),
     EventCount = count()
-    by UserPrincipalName
+    by UserId
 | where DistinctIPs > 10
 | sort by DistinctIPs desc
 
 // -----------------------------------------------------------------------------
-// HUNT 2: Token Refresh Patterns Outside Business Hours
+// HUNT 2: Non-Interactive Sign-Ins Outside Business Hours
 // Purpose: Surface users with significant non-interactive sign-in activity
 //   during off-hours (22:00–06:00 UTC). Automated token replay by infostealers
 //   often runs in different time zones than the victim, producing off-hours
@@ -35,20 +37,22 @@ AADNonInteractiveUserSignInLogs
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(7d)
 | where ResultType == "0"
+| where isnotempty(UserId)
 | extend HourOfDay = hourofday(TimeGenerated)
 | where HourOfDay >= 22 or HourOfDay < 6
 | summarize
+    UserNames = make_set(UserPrincipalName, 10),
     OffHoursCount = count(),
     DistinctIPs = dcount(IPAddress),
     IPs = make_set(IPAddress, 10),
     Apps = make_set(AppDisplayName, 10),
     Countries = make_set(Location, 10)
-    by UserPrincipalName
+    by UserId
 | where OffHoursCount > 20
 | sort by OffHoursCount desc
 
 // -----------------------------------------------------------------------------
-// HUNT 3: Sessions Spanning Multiple Countries in Single Day
+// HUNT 3: Users Signing In from Multiple Countries in Single Day
 // Purpose: Find users with successful authentications from 3+ countries within
 //   a single day. Legitimate users rarely operate from more than 2 countries
 //   in a 24-hour window. Token distribution to geographically diverse attacker
@@ -58,34 +62,36 @@ AADNonInteractiveUserSignInLogs
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(7d)
 | where ResultType == "0"
+| where isnotempty(UserId)
 | extend Country = tostring(parse_json(tostring(LocationDetails)).countryOrRegion)
 | where isnotempty(Country)
 | summarize
+    UserNames = make_set(UserPrincipalName, 10),
     DistinctCountries = dcount(Country),
     Countries = make_set(Country, 20),
     DistinctIPs = dcount(IPAddress),
     IPs = make_set(IPAddress, 15),
     EventCount = count()
-    by UserPrincipalName, bin(TimeGenerated, 1d)
+    by UserId, bin(TimeGenerated, 1d)
 | where DistinctCountries >= 3
 | sort by DistinctCountries desc
 
 // -----------------------------------------------------------------------------
-// HUNT 4: High-Risk Sign-Ins Without MFA Challenge
-// Purpose: Identify sign-ins flagged as medium or high risk where MFA was not
-//   enforced. These represent sessions where stolen tokens bypassed MFA because
-//   the original authentication already satisfied the MFA requirement. The token
-//   carries the MFA claim even when replayed by an attacker.
+// HUNT 4: Risky sign-ins requiring authentication detail review
+// An absent or non-MFA requirement alone cannot establish bypass. Review
+// authentication steps, prior session claims and Conditional Access results.
 // Lookback: 14 days
 // -----------------------------------------------------------------------------
 SigninLogs
 | where TimeGenerated > ago(14d)
 | where RiskLevelDuringSignIn in ("medium", "high")
 | where ResultType == "0"
+| where isnotempty(UserId)
 | where AuthenticationRequirement != "multiFactorAuthentication"
     or isempty(AuthenticationRequirement)
 | project
     TimeGenerated,
+    UserId,
     UserPrincipalName,
     IPAddress,
     Location,
@@ -93,6 +99,7 @@ SigninLogs
     RiskEventTypes_V2,
     AppDisplayName,
     AuthenticationRequirement,
+    AuthenticationDetails,
     ConditionalAccessStatus = tostring(ConditionalAccessStatus)
 
 // -----------------------------------------------------------------------------
@@ -108,27 +115,31 @@ let BaselineEnd = 1d;
 let KnownDevices = AADNonInteractiveUserSignInLogs
     | where TimeGenerated between (ago(LookbackPeriod) .. ago(BaselineEnd))
     | where ResultType == "0"
+    | where isnotempty(UserId)
     | extend DeviceId = tostring(parse_json(DeviceDetail).deviceId)
     | where isnotempty(DeviceId)
-    | summarize by UserPrincipalName, DeviceId;
+    | summarize by UserId, DeviceId;
 let KnownLocations = AADNonInteractiveUserSignInLogs
     | where TimeGenerated between (ago(LookbackPeriod) .. ago(BaselineEnd))
     | where ResultType == "0"
+    | where isnotempty(UserId)
     | extend City = tostring(parse_json(tostring(LocationDetails)).city)
     | extend Country = tostring(parse_json(tostring(LocationDetails)).countryOrRegion)
     | where isnotempty(City)
-    | summarize by UserPrincipalName, City, Country;
+    | summarize by UserId, City, Country;
 AADNonInteractiveUserSignInLogs
 | where TimeGenerated > ago(BaselineEnd)
 | where ResultType == "0"
+| where isnotempty(UserId)
 | extend DeviceId = tostring(parse_json(DeviceDetail).deviceId)
 | extend City = tostring(parse_json(tostring(LocationDetails)).city)
 | extend Country = tostring(parse_json(tostring(LocationDetails)).countryOrRegion)
 | where isnotempty(DeviceId) and isnotempty(City)
-| join kind=leftanti (KnownDevices) on UserPrincipalName, DeviceId
-| join kind=leftanti (KnownLocations) on UserPrincipalName, City, Country
+| join kind=leftanti (KnownDevices) on UserId, DeviceId
+| join kind=leftanti (KnownLocations) on UserId, City, Country
 | project
     TimeGenerated,
+    UserId,
     UserPrincipalName,
     DeviceId,
     City,
