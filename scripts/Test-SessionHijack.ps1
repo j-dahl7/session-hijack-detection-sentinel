@@ -195,7 +195,7 @@ Write-Host "  Enable them with Deploy-Lab.ps1 -EnableRules before expecting aler
 Write-Host ""
 Write-Host "Detection expectations (dependent on enabled rules and actual sign-in telemetry):" -ForegroundColor Yellow
 Write-Host "  Rule 1 (Token Replay):     If current IP is new for your account"
-Write-Host "  Rule 3 (Surge):            Requires non-interactive sign-in volume above baseline"
+Write-Host "  Rule 3 (Surge):            Requires over 20 in one hour and over 3x the prior average when available"
 Write-Host "  Rule 4 (Fingerprint):      Requires real DeviceDetail fingerprint diversity"
 Write-Host "  Rule 2 (Impossible Travel): Requires sign-in locations and times meeting Rule 2"
 Write-Host "  Rule 5 (Revoked Grant):    Requires 50173 then same-UserId success from another IP"

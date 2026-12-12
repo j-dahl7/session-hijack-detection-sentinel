@@ -48,11 +48,11 @@ class SessionHijackScriptContractTests(unittest.TestCase):
             self.deploy_source,
         )
         self.assertIn(
-            "by UserId, UserPrincipalName, SessionId, bin(TimeGenerated, TimeWindowHours)",
+            "by UserId, SessionId, WindowEnd",
             self.deploy_source,
         )
         self.assertIn(
-            "project TimeGenerated, UserId, UserPrincipalName, SessionId, DistinctFingerprints",
+            "project TimeGenerated = WindowEnd, UserId, UserPrincipalName, SessionId, DistinctFingerprints",
             self.deploy_source,
         )
 
