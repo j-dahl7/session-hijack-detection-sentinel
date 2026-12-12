@@ -33,11 +33,11 @@ PowerShell parsing and the offline test suite. Nothing was deployed.
 
 | Resource | Type | MITRE |
 |---|---|---|
-| LAB - Token Replay from New Device or IP | Analytics Rule (High) | Unfamiliar user/IP/device-ID tuple; a new combination does not prove either value is globally new. T1539, T1550.001 |
+| LAB - Token Replay from New Device or IP | Analytics Rule (Medium) | Unfamiliar user/IP/device-ID tuple; a new combination does not prove either value is globally new. T1539, T1550.001 |
 | LAB - Impossible Travel on Token Refresh | Analytics Rule (High) | 500 km/h triage threshold; legitimate flights, VPN egress, and GeoIP error require context and tenant tuning. T1539 |
 | LAB - Anomalous Non-Interactive Sign-in Surge | Analytics Rule (Medium) | T1539, T1550.001 |
 | LAB - Browser or OS Mismatch in Same Session | Analytics Rule (Medium) | T1539, T1550.001 |
-| LAB - Revoked Grant Followed by New-IP Authentication | Analytics Rule (High) | Entra error 50173 followed by a same-UserId success from a different IP; triage lead, not proof of theft or CAE enforcement. T1539, T1550.001 |
+| LAB - Revoked Grant Followed by New-IP Authentication | Analytics Rule (Medium) | Entra error 50173 followed by a same-UserId success from a different IP; triage lead, not proof of theft or CAE enforcement. T1539, T1550.001 |
 | Session Hijack Threat Dashboard | Workbook | - |
 
 All five rules are created disabled; the next section explains how to enable
@@ -169,10 +169,24 @@ its disabled default. The helper accepts `-TenantId`, `-BurstCount` (default
 failures without printing response bodies. An HTTP 401, 403 or 429 stops the entire check,
 even after a successful request. Each required series needs at least one success.
 
-Rule 3 requires prior history and more than 20 successful non-interactive
-sign-ins in one hour, strictly above three times the preceding 167-hour
-average. The workbook shows fingerprint diversity across the selected
-period. Rule 4 requires a single recorded session in a four-hour bucket.
+Rule 3 evaluates one-hour windows ending every 30 minutes from two hours
+ago through now. More than 20 successful non-interactive sign-ins must
+also exceed three times the hourly average over the preceding 167 hours.
+Without prior rows, the absolute threshold applies, `HasBaseline` is false
+and `SpikeRatio` is null. Check onboarding and log availability in these
+cases. A window excludes its start and includes its end. The eight-day
+query period covers the full history for each window. Only the latest
+matching window per user is returned.
+
+Rule 4 requires at least three browser and OS combinations for one user and
+recorded session in a rolling four-hour window. Each distinct event time
+can end a window. The latest matching window per user and session wins.
+The workbook shows diversity over its full selected period. Review query
+cost and normal client diversity in your workspace before enabling this rule.
+
+Rules 1 and 5 are Medium triage signals. A single unfamiliar combination
+or a revocation followed by a different IP can have a benign explanation.
+
 A declined deployment or cleanup action returns a partial failure and
 identifies the resources left unchanged. Cleanup reads each target again after
 confirmation and checks for absence after deletion. If the platform still lists
@@ -186,14 +200,15 @@ Graph failures. CI also parses and binds all five actual deployed KQL queries
 with checksum-pinned Microsoft Kusto Language tooling. These are source and
 mocked-transport checks, not a new Sentinel deployment or live detection result.
 
-Scheduled rules retain their historical correlation windows and gate output on
-source evidence ingested in the last hour (falling back to event time only when
+The five hourly rules look for evidence ingested in the past two hours
+(falling back to event time only when
 ingestion time is unavailable). Rule 1 considers newly arrived *unfamiliar*
 evidence; Rule 5 considers either side of the correlation, including a late
-revocation record. This avoids repeating unchanged day-old matches on every
-hourly run. New evidence can still update an existing group; this is not an
-exactly-once guarantee, and outages or irregular scheduling need independent
-replay and tenant validation. Rule 1 compares the most recent day with the preceding 13 days.
+revocation record. The overlapping hour helps with delayed runs and can
+repeat an alert. The requested five-hour incident grouping uses matching
+mapped entities and leaves closed incidents closed. Verify that behavior
+in your workspace. Events outside the event-time windows, long gaps and
+reingested data still need independent review. Rule 1 compares the most recent day with the preceding 13 days.
 
 All rules retain nonempty immutable `UserId` in their output and map it to the
 Account `AadUserId`; alerts use `AlertPerResult` to avoid combining unrelated
