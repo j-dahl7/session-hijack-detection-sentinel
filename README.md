@@ -106,7 +106,14 @@ git clone https://github.com/j-dahl7/session-hijack-detection-sentinel.git
 cd session-hijack-detection-sentinel
 ```
 
-Deploy to your existing Sentinel workspace:
+Before deployment, compare the subscription and existing workspace with your
+approved lab records. Preview the rule and workbook changes first.
+
+```powershell
+./scripts/Deploy-Lab.ps1 -ResourceGroup "rg-sentinel-lab" -WorkspaceName "law-sentinel-lab" -WhatIf
+```
+
+After reviewing the preview, deploy to that workspace.
 
 ```powershell
 # Creates the workbook and the five rules, disabled (safe default)
@@ -165,7 +172,9 @@ Deployment parameters are `-ResourceGroup`, `-WorkspaceName`,
 `-EnableSentinelRules`), `-Destroy`, and PowerShell's common `-WhatIf` switch.
 `Get-Help ./scripts/Deploy-Lab.ps1 -Parameter EnableRules` shows the switch and
 its disabled default. The helper accepts `-TenantId`, `-BurstCount` (default
-30, range 1–60), and `-SkipBurst`. The helper counts successes and classifies
+30, range 1–60), `-SkipBurst`, `-ShowIdentity` and `-ShowPublicIP`. The last
+two switches are optional. Leave them off for recorded sessions.
+The helper counts successes and classifies
 failures without printing response bodies. An HTTP 401, 403 or 429 stops the entire check,
 even after a successful request. Each required series needs at least one success.
 
@@ -293,9 +302,11 @@ switch displays the signed-in account. Only `-ShowPublicIP` contacts
 
 ## Cleanup Scope
 
-Destroy mode removes only the five deterministically identified, ownership-
-marked analytics rules, enabled or disabled, and the ownership-tagged workbook
-from the named existing workspace. It does not delete the resource group,
+Destroy mode targets the five current rules, the former
+`LAB - CAE Revocation Followed by New Location Auth` rule if present, and the
+workbook in the named workspace. Each target must match its deterministic ID
+and ownership markers. Both enabled and disabled rules are in scope. Check
+the preview for legacy IDs as well. Cleanup does not delete the resource group,
 workspace, diagnostic settings, sign-in data, incidents, or shared
 licensing/configuration.
 Always run `-Destroy -WhatIf` first and verify the subscription, resource group,
