@@ -111,7 +111,14 @@ class ReviewRepairTests(unittest.TestCase):
                 {'enabled','reopenClosedIncident','lookbackDuration','matchingMethod'})
             self.assertIn('UserId',rule['query'].split('| project')[-1])
         self.assertEqual(rules[0]['queryPeriod'],'P14D')
-        self.assertEqual(rules[2]['queryPeriod'],'P7D')
+        self.assertEqual(rules[2]['queryPeriod'],'P8D')
+        self.assertEqual([r['severity'] for r in rules], ['Medium', 'High', 'Medium', 'Medium', 'Medium'])
+        for rule in rules:
+            self.assertEqual(rule['queryFrequency'], 'PT1H')
+            self.assertEqual(rule['incidentConfiguration']['groupingConfiguration'], {
+                'enabled': True, 'reopenClosedIncident': False,
+                'lookbackDuration': 'PT5H', 'matchingMethod': 'AllEntities',
+            })
 
     def test_known_owned_legacy_rule_is_included_in_cleanup(self):
         result=self.run_case('legacy_owned')
@@ -136,10 +143,61 @@ class ReviewRepairTests(unittest.TestCase):
         query=(ROOT/"detection/analytics-rules.kql").read_text(encoding="utf-8")
         self.assertIn("BaselineHours = (BaselinePeriod - DetectionWindow) / 1h", query)
         self.assertIn("count() / BaselineHours", query)
-        self.assertIn("join kind=inner (Baseline) on UserId", query)
+        self.assertIn("join kind=leftouter (Baseline) on UserId, WindowEnd", query)
         self.assertIn("CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold",query)
-        for history,current,expected in ((1670,30,False),(1670,31,True),(167,20,False),(0,31,False)):
-            self.assertEqual(bool(history) and current > history / 167 * 3 and current > 20,expected)
+        for history,current,expected in ((1670,30,False),(1670,31,True),(167,20,False),(0,20,False),(0,21,True),(0,31,True)):
+            self.assertEqual(current > history / 167 * 3 and current > 20,expected)
+
+    def test_surge_revisits_delayed_evidence_and_excludes_window_start(self):
+        query = (ROOT / "detection/analytics-rules.kql").read_text()
+        self.assertIn("range(ago(2h), now(), 30m)", query)
+        self.assertIn("TimeGenerated > WindowEnd - DetectionWindow and TimeGenerated <= WindowEnd", query)
+        self.assertIn("TimeGenerated <= WindowEnd - DetectionWindow", query)
+        self.assertIn("BaselineHourlyAvg = coalesce(BaselineHourlyAvg, 0.0)", query)
+        self.assertIn("SpikeRatio = iff(HasBaseline,", query)
+        self.assertIn("summarize arg_max(WindowEnd, *) by UserId", query)
+
+        def newest(events, now=180):
+            # Minutes, with each tuple recording event and arrival separately.
+            for end in range(now, now - 121, -30):
+                recent = [arrival for at, arrival in events if end - 60 < at <= end]
+                history = sum(end - 7 * 24 * 60 < at <= end - 60 for at, _ in events)
+                if len(recent) > max(20, history / 167 * 3) and max(recent) > now - 120:
+                    return end, len(recent), bool(history)
+            return None
+
+        # A burst split by the previous hourly boundary would be missed by
+        # a single last-hour count. Keep one most recent qualifying window.
+        self.assertEqual(newest([(119, 155)] * 10 + [(121, 155)] * 11), (150, 21, False))
+        self.assertEqual(newest([(120, 177)] + [(180, 180)] * 21), (180, 21, True))
+        self.assertIsNone(newest([(120, 177)] + [(180, 180)] * 20))
+        self.assertIsNone(newest([(60, 60)] * 21))
+        self.assertEqual(newest([(60, 61)] * 21), (90, 21, False))
+
+    def test_fingerprint_windows_cross_boundaries_without_mixing_sessions(self):
+        query = (ROOT / "detection/analytics-rules.kql").read_text()
+        self.assertIn("distinct UserId, SessionId, WindowEnd = TimeGenerated", query)
+        self.assertIn(") on UserId, SessionId, Bucket", query)
+        self.assertIn("TimeGenerated > WindowEnd - TimeWindowHours and TimeGenerated <= WindowEnd", query)
+        self.assertIn("summarize arg_max(WindowEnd, *) by UserId, SessionId", query)
+
+        def windows(rows, now=300):
+            found = {}
+            for user, session, end in {(r[0], r[1], r[2]) for r in rows if r[0] and r[1]}:
+                matches = [(arrival, label) for owner, key, at, arrival, label in rows
+                           if (owner, key) == (user, session) and end - 240 < at <= end]
+                if len({label for _, label in matches}) >= 3 and max(t for t, _ in matches) > now - 120:
+                    found[user, session] = max(found.get((user, session), -1), end)
+            return found
+
+        first = ("u", "s", 239, 239, "a")
+        tied = [("u", "s", 241, 241, name) for name in ("b", "c")]
+        self.assertEqual(windows([first, *tied]), {("u", "s"): 241})
+        self.assertEqual(windows([first, *tied, ("u", "s", 244, 245, "c")]), {("u", "s"): 244})
+        for other in [("u", "different", 239, 239, "a"), ("other", "s", 239, 239, "a"),
+                      ("u", "s", 1, 239, "a"), ("u", "", 239, 239, "a")]:
+            self.assertEqual(windows([other, *tied]), {})
+        self.assertEqual(windows([("u", "s", 2, 239, "a"), *tied]), {("u", "s"): 241})
 
     def test_failed_required_requests_are_sanitized(self):
         script=r"""
@@ -223,7 +281,7 @@ class ReviewRepairTests(unittest.TestCase):
             extracted=chunk[chunk.index('let '):].split('// ---')[0].strip()
             self.assertEqual(' '.join(query.split()),' '.join(extracted.split()))
             self.assertIn('ingestion_time()',query)
-            self.assertRegex(query,r'(LatestEvidence|max_of\([^\n]+\)) > ago\(1h\)')
+            self.assertRegex(query,r'(LatestEvidence|max_of\([^\n]+\)) > ago\(2h\)')
         self.assertIn('maxif(ArrivalTime, IsUnfamiliar)',actual[0])
         self.assertIn('max_of(RevocationArrival, AuthArrival)',actual[4])
         self.assertIn('(TimeGenerated - PrevTime) / 1h',actual[1])

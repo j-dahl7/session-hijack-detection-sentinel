@@ -405,8 +405,8 @@ Write-Host "`n[3/7] Deploying Sentinel analytics rules..." -ForegroundColor Yell
 $rules = @(
     @{
         displayName = "LAB - Token Replay from New Device or IP"
-        description = "Detects non-interactive sign-ins from a device+IP combination never seen for the user in the past 14 days. Infostealers replay stolen cookies from unknown infrastructure."
-        severity    = "High"
+        description = "Flags a user, device and IP combination absent from the preceding 13-day comparison period. Review expected changes of network or device."
+        severity    = "Medium"
         query       = @"
 let LookbackPeriod = 14d;
 let DetectionWindow = 1d;
@@ -432,7 +432,7 @@ AADNonInteractiveUserSignInLogs
 | extend IsUnfamiliar = isnull(Known)
 | summarize LatestEvidence = maxif(ArrivalTime, IsUnfamiliar), UnfamiliarEvents = countif(IsUnfamiliar), NewIPCount = dcountif(IPAddress, IsUnfamiliar), IPs = make_set_if(IPAddress, IsUnfamiliar, 10), Apps = make_set_if(AppDisplayName, IsUnfamiliar, 10), OS_Set = make_set_if(OS, IsUnfamiliar, 5), Browser_Set = make_set_if(Browser, IsUnfamiliar, 5), EventCount = count() by UserId, UserPrincipalName, bin(TimeGenerated, 1h)
 | where UnfamiliarEvents >= MinUnfamiliarEvents
-| where LatestEvidence > ago(1h)
+| where LatestEvidence > ago(2h)
 | project TimeGenerated, UserId, UserPrincipalName, UnfamiliarEvents, NewIPCount, IPs, Apps, OS_Set, Browser_Set, EventCount
 "@
         # LookbackPeriod is 14d, so the rule must be able to see 14 days. Under the
@@ -464,7 +464,7 @@ AADNonInteractiveUserSignInLogs
 | sort by UserId asc, TimeGenerated asc
 | extend PrevLat = prev(Lat, 1), PrevLon = prev(Lon, 1), PrevTime = prev(TimeGenerated, 1), PrevUser = prev(UserId, 1), PrevArrivalTime = prev(ArrivalTime, 1), PrevCity = prev(City, 1), PrevCountry = prev(Country, 1)
 | where UserId == PrevUser
-| where max_of(ArrivalTime, PrevArrivalTime) > ago(1h)
+| where max_of(ArrivalTime, PrevArrivalTime) > ago(2h)
 | extend TimeDeltaHours = (TimeGenerated - PrevTime) / 1h
 | where TimeDeltaHours >= 0
 | extend DistanceKm = geo_distance_2points(Lon, Lat, PrevLon, PrevLat) / 1000.0
@@ -478,7 +478,7 @@ AADNonInteractiveUserSignInLogs
     },
     @{
         displayName = "LAB - Anomalous Non-Interactive Sign-in Surge"
-        description = "Requires over 20 successful non-interactive sign-ins and more than three times the hourly average over the preceding 167 hours. Requires prior history."
+        description = "Flags over 20 successful non-interactive sign-ins in one hour above three times the preceding 167-hour average. With no history only the absolute threshold applies."
         severity    = "Medium"
         query       = @"
 let BaselinePeriod = 7d;
@@ -486,48 +486,79 @@ let DetectionWindow = 1h;
 let SpikeMultiplier = 3;
 let MinAbsoluteThreshold = 20;
 let BaselineHours = (BaselinePeriod - DetectionWindow) / 1h;
+// Revisit one-hour windows ending every 30 minutes over the last two hours.
+// Each window excludes its starting instant and includes its ending instant.
+let Candidates = materialize(
+    AADNonInteractiveUserSignInLogs
+    | where TimeGenerated > ago(3h) and TimeGenerated <= now()
+    | where ResultType == "0" and isnotempty(UserId)
+    | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
+    | extend WindowEnd = range(ago(2h), now(), 30m)
+    | mv-expand WindowEnd to typeof(datetime)
+    | where TimeGenerated > WindowEnd - DetectionWindow and TimeGenerated <= WindowEnd
+    | summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId, WindowEnd
+    | where LatestEvidence > ago(2h) and CurrentCount > MinAbsoluteThreshold
+);
+// Eight days of source data cover a full seven-day span for every older window.
 let Baseline = AADNonInteractiveUserSignInLogs
-    | where TimeGenerated between (ago(BaselinePeriod) .. ago(DetectionWindow))
-    | where ResultType == "0"
-| where isnotempty(UserId)
-    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId;
-AADNonInteractiveUserSignInLogs
-| where TimeGenerated > ago(DetectionWindow)
-| where ResultType == "0"
-| where isnotempty(UserId)
-| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), CurrentCount = count(), UserPrincipalName = take_any(UserPrincipalName), DistinctApps = dcount(AppDisplayName), Apps = make_set(AppDisplayName, 15), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10) by UserId
-| join kind=inner (Baseline) on UserId
+    | where TimeGenerated > ago(8d)
+    | where ResultType == "0" and isnotempty(UserId)
+    | project UserId, TimeGenerated
+    | join kind=inner (Candidates | project UserId, WindowEnd) on UserId
+    | where TimeGenerated > WindowEnd - BaselinePeriod and TimeGenerated <= WindowEnd - DetectionWindow
+    | summarize BaselineHourlyAvg = count() / BaselineHours by UserId, WindowEnd;
+Candidates
+| join kind=leftouter (Baseline) on UserId, WindowEnd
+| extend HasBaseline = isnotnull(BaselineHourlyAvg), BaselineHourlyAvg = coalesce(BaselineHourlyAvg, 0.0)
 | where CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold
-| extend SpikeRatio = round(CurrentCount / BaselineHourlyAvg, 1)
-| where LatestEvidence > ago(1h)
-| project TimeGenerated = now(), UserId, UserPrincipalName, CurrentCount, BaselineHourlyAvg = round(BaselineHourlyAvg, 1), SpikeRatio, DistinctApps, Apps, DistinctIPs, IPs
+| extend SpikeRatio = iff(HasBaseline, round(CurrentCount / BaselineHourlyAvg, 1), real(null))
+| summarize arg_max(WindowEnd, *) by UserId
+| project TimeGenerated = WindowEnd, UserId, UserPrincipalName, CurrentCount, HasBaseline, BaselineHourlyAvg = round(BaselineHourlyAvg, 1), SpikeRatio, DistinctApps, Apps, DistinctIPs, IPs
 "@
-        queryPeriod    = "P7D"
+        queryPeriod    = "P8D"
         tactics        = @("CredentialAccess", "LateralMovement")
         techniques     = @("T1539", "T1550")
     },
     @{
         displayName = "LAB - Browser or OS Mismatch in Same Session"
-        description = "Detects 3+ distinct browser/OS fingerprints for the same recorded Entra session in a fixed 4-hour bucket. Rows without SessionId are excluded."
+        description = "Detects 3+ distinct browser/OS fingerprints for the same recorded Entra session in a rolling four-hour window. Rows without SessionId are excluded."
         severity    = "Medium"
         query       = @"
 let FingerprintThreshold = 3;
 let TimeWindowHours = 4h;
-AADNonInteractiveUserSignInLogs
-| where TimeGenerated > ago(1d)
-| where ResultType == "0"
-| where isnotempty(UserId)
-| where isnotempty(UserPrincipalName) and isnotempty(SessionId)
-| extend OS = tostring(parse_json(DeviceDetail).operatingSystem)
-| extend Browser = tostring(parse_json(DeviceDetail).browser)
-| where isnotempty(OS) and isnotempty(Browser)
-| extend Fingerprint = strcat(OS, "|", Browser)
-| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| summarize LatestEvidence = max(ArrivalTime), DistinctFingerprints = dcount(Fingerprint), Fingerprints = make_set(Fingerprint, 10), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10), Apps = make_set(AppDisplayName, 10), EventCount = count() by UserId, UserPrincipalName, SessionId, bin(TimeGenerated, TimeWindowHours)
+let SessionRows = AADNonInteractiveUserSignInLogs
+    | where TimeGenerated > ago(1d) and TimeGenerated <= now()
+    | where ResultType == "0"
+    | where isnotempty(UserId)
+    | where isnotempty(UserPrincipalName) and isnotempty(SessionId)
+    | extend OS = tostring(parse_json(DeviceDetail).operatingSystem)
+    | extend Browser = tostring(parse_json(DeviceDetail).browser)
+    | where isnotempty(OS) and isnotempty(Browser)
+    | extend Fingerprint = strcat(OS, "|", Browser)
+    | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
+    | project TimeGenerated, UserId, UserPrincipalName, SessionId, Fingerprint, IPAddress, AppDisplayName, ArrivalTime;
+// Restrict the rolling comparison to active sessions that can meet the threshold.
+let ActiveSessions = SessionRows
+    | summarize LastArrival = max(ArrivalTime), FingerprintCount = dcount(Fingerprint) by UserId, SessionId
+    | where LastArrival > ago(2h) and FingerprintCount >= FingerprintThreshold;
+let Candidates = materialize(SessionRows | join kind=leftsemi (ActiveSessions) on UserId, SessionId);
+// A distinct end per timestamp avoids repeating tied anchors. Each event
+// belongs only to its own or the next four-hour bucket of possible ends.
+let Ends = Candidates
+    | distinct UserId, SessionId, WindowEnd = TimeGenerated
+    | extend Bucket = bin(WindowEnd, TimeWindowHours);
+Ends
+| join kind=inner (
+    Candidates
+    | extend Bucket = pack_array(bin(TimeGenerated, TimeWindowHours), bin(TimeGenerated, TimeWindowHours) + TimeWindowHours)
+    | mv-expand Bucket to typeof(datetime)
+) on UserId, SessionId, Bucket
+| where TimeGenerated > WindowEnd - TimeWindowHours and TimeGenerated <= WindowEnd
+| summarize LatestEvidence = max(ArrivalTime), UserPrincipalName = take_any(UserPrincipalName), DistinctFingerprints = dcount(Fingerprint), Fingerprints = make_set(Fingerprint, 10), DistinctIPs = dcount(IPAddress), IPs = make_set(IPAddress, 10), Apps = make_set(AppDisplayName, 10), EventCount = count() by UserId, SessionId, WindowEnd
 | where DistinctFingerprints >= FingerprintThreshold
-| where LatestEvidence > ago(1h)
-| project TimeGenerated, UserId, UserPrincipalName, SessionId, DistinctFingerprints, Fingerprints, DistinctIPs, IPs, Apps, EventCount
+| where LatestEvidence > ago(2h)
+| summarize arg_max(WindowEnd, *) by UserId, SessionId
+| project TimeGenerated = WindowEnd, UserId, UserPrincipalName, SessionId, DistinctFingerprints, Fingerprints, DistinctIPs, IPs, Apps, EventCount
 "@
         tactics        = @("DefenseEvasion", "CredentialAccess")
         techniques     = @("T1539", "T1550")
@@ -535,7 +566,7 @@ AADNonInteractiveUserSignInLogs
     @{
         displayName = "LAB - Revoked Grant Followed by New-IP Authentication"
         description = "Detects Microsoft Entra error 50173 followed by successful authentication for the same immutable user ID from a different IP within 30 minutes. This is a triage lead, not proof of token theft or CAE enforcement."
-        severity    = "High"
+        severity    = "Medium"
         query       = @"
 let CorrelationWindow = 30m;
 let RevokedGrants = union withsource=RevocationTable isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
@@ -552,7 +583,7 @@ RevokedGrants
 | join kind=inner (SuccessfulAuth) on UserId
 | where AuthTime > RevocationTime and AuthTime <= RevocationTime + CorrelationWindow
 | where RevokedIP != AuthIP
-| where max_of(RevocationArrival, AuthArrival) > ago(1h)
+| where max_of(RevocationArrival, AuthArrival) > ago(2h)
 | project TimeGenerated = RevocationTime, RevocationTime, AuthTime, UserId, UserPrincipalName = coalesce(AuthUPN, RevokedUPN), RevokedIP, AuthIP, AppDisplayName, RevocationTable, AuthTable, TimeDelta = AuthTime - RevocationTime
 "@
         tactics        = @("CredentialAccess", "Persistence", "LateralMovement")
@@ -740,11 +771,11 @@ Write-Host "`n[7/7] $completionLabel" -ForegroundColor Green
 Write-Host ""
 Write-Host "=== $(if ($WhatIfPreference) { 'Planned Resources' } else { 'Deployed Resources' }) ===" -ForegroundColor Cyan
 Write-Host "  Analytics Rules: 5 scheduled rules"
-Write-Host "    - LAB - Token Replay from New Device or IP (High)"
+Write-Host "    - LAB - Token Replay from New Device or IP (Medium)"
 Write-Host "    - LAB - Impossible Travel on Token Refresh (High)"
 Write-Host "    - LAB - Anomalous Non-Interactive Sign-in Surge (Medium)"
 Write-Host "    - LAB - Browser or OS Mismatch in Same Session (Medium)"
-Write-Host "    - LAB - Revoked Grant Followed by New-IP Authentication (High)"
+Write-Host "    - LAB - Revoked Grant Followed by New-IP Authentication (Medium)"
 if ($RulesEnabled) {
     Write-Host "  Rule state:      ENABLED by -EnableRules (hourly runs; each result requests an alert, with incident creation on)"
 } else {
@@ -763,7 +794,7 @@ if ($RulesEnabled) {
     Write-Host "     A rerun rewrites each rule from this repository; if you edited a rule in the"
     Write-Host "     portal, enable it on the Active rules tab instead. A later run without"
     Write-Host "     -EnableRules disables the rules again. Enable them before generating test"
-    Write-Host "     activity: each rule alerts only on evidence ingested in the hour before a run."
+    Write-Host "     activity: each rule alerts only on evidence ingested in the two hours before a run."
 }
 Write-Host "  3. Open Workbooks > 'Session Hijack Threat Dashboard'"
 Write-Host "  4. Run hunting queries in detection/hunting-queries.kql"
