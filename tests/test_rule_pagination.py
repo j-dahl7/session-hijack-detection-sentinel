@@ -47,10 +47,11 @@ function global:az {
     elseif ($request -match 'onboardingStates') { '{"value":[{"name":"default"}]}' }
     elseif ($request -match 'cloud show') { "$armOrigin/" }
     elseif ($request -match '--method GET' -and $request -match 'alertRules') {
+        if ($global:Deleted) { return '{"value":[]}' }
         $global:PageCount++
         if ($global:PageCount -gt 101) { throw 'Test guard: pagination did not stop' }
         $page = @{value=@(); nextLink=$secondUrl}
-        if ($global:PageCount -eq 1) {
+        if ($args -contains $initialUrl) {
             if ($env:PAGINATION_CASE -in @('foreign_id', 'foreign_name', 'foreign_cleanup', 'duplicate_id')) {
                 $page.value = @((New-Rule $firstName))
             }
@@ -91,7 +92,7 @@ function global:az {
         $page | ConvertTo-Json -Depth 10 -Compress
     }
     elseif ($request -match '--method DELETE' -and $env:PAGINATION_CASE -in @('owned_cleanup', 'relative_owned', 'sovereign_owned')) {
-        # Simulated success: no command is forwarded to the real Azure CLI.
+        $global:Deleted = $true
     }
     elseif ($request -match '(--method PUT|--method PATCH|--method POST|--method DELETE)') {
         throw "Unexpected cloud mutation: $request"
@@ -159,7 +160,7 @@ class RulePaginationTests(unittest.TestCase):
             with self.subTest(case=case):
                 result = self.run_case(case, "destroy")
                 self.assertIsNone(result["error"], result)
-                self.assertEqual(result["pageCount"], 2)
+                self.assertEqual(result["pageCount"], 4)
                 deletes = [call for call in result["calls"] if "--method DELETE" in call]
                 self.assertEqual(len(deletes), 1, result)
                 self.assertIn("/alertRules/", deletes[0])
