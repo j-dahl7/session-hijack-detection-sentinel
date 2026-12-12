@@ -165,7 +165,16 @@ Deployment parameters are `-ResourceGroup`, `-WorkspaceName`,
 `-EnableSentinelRules`), `-Destroy`, and PowerShell's common `-WhatIf` switch.
 `Get-Help ./scripts/Deploy-Lab.ps1 -Parameter EnableRules` shows the switch and
 its disabled default. The helper accepts `-TenantId`, `-BurstCount` (default
-30), and `-SkipBurst`.
+30, range 1–60), and `-SkipBurst`. The helper counts successes and classifies
+failures without printing response bodies. It stops a series on HTTP 401,
+403 or 429. Each required series needs at least one success.
+
+Rule 3 requires prior history and more than 20 successful non-interactive
+sign-ins in one hour, strictly above three times the preceding 167-hour
+average. The workbook shows fingerprint diversity across the selected
+period. Rule 4 requires a single recorded session in a four-hour bucket.
+A declined deployment or cleanup action returns a partial failure and
+identifies the resources left unchanged.
 
 ## Validation Expectations
 

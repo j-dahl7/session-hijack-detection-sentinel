@@ -31,7 +31,7 @@ function global:az {
     }
     if ($request -match '^monitor log-analytics query') { return '[]' }
     if ($request -match '--method GET' -and $request -match 'alertRules') {
-        if ($env:REPAIR_CASE -eq 'legacy_owned') {
+        if ($env:REPAIR_CASE -in 'legacy_owned','legacy_preview') {
             $name = 'LAB - CAE Revocation Followed by New Location Auth'
             $owner = 'nine-lives-zero-trust:session-hijack-detection-sentinel'
             $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$testWorkspace|$owner|rule:$name"))
@@ -59,8 +59,8 @@ function global:az {
 }
 $failure=$null; $output=''
 try {
-    if ($env:REPAIR_CASE -eq 'legacy_owned') {
-        $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy 3>&1 6>&1 | Out-String
+    if ($env:REPAIR_CASE -in 'legacy_owned','legacy_preview') {
+        $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy -WhatIf:($env:REPAIR_CASE -eq 'legacy_preview') 3>&1 6>&1 | Out-String
     } else {
         $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law 3>&1 6>&1 | Out-String
     }
@@ -115,6 +115,40 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertIsNone(result['error'],result)
         self.assertEqual(sum('--method DELETE' in x for x in result['calls']),1)
 
+    def test_legacy_cleanup_preview_prints_verified_scope(self):
+        result=self.run_case("legacy_preview")
+        self.assertIsNone(result["error"])
+        self.assertIn("Subscription 00000000-",result["output"])
+        self.assertRegex(result["output"], r"Rule [0-9a-f-]{36} .*CAE Revocation .*ownership verified")
+        self.assertFalse(any("--method DELETE" in c for c in result["calls"]))
+
+    def test_rule_three_boundary(self):
+        query=(ROOT/"detection/analytics-rules.kql").read_text(encoding="utf-8")
+        self.assertIn("BaselineHours = (BaselinePeriod - DetectionWindow) / 1h", query)
+        self.assertIn("count() / BaselineHours", query)
+        self.assertIn("join kind=inner (Baseline) on UserId", query)
+        self.assertIn("CurrentCount > BaselineHourlyAvg * SpikeMultiplier and CurrentCount > MinAbsoluteThreshold",query)
+        for history,current,expected in ((1670,30,False),(1670,31,True),(167,20,False),(0,31,False)):
+            self.assertEqual(bool(history) and current > history / 167 * 3 and current > 20,expected)
+
+    def test_failed_required_requests_are_sanitized(self):
+        script=r"""
+        function global:az { 'private-test-token' }
+        function global:Start-Sleep {}
+        function global:Invoke-RestMethod {
+            $errorObject=[Exception]::new('private-error-body')
+            $errorObject | Add-Member Response @{StatusCode=403}
+            throw $errorObject
+        }
+        & (Join-Path $env:LAB_ROOT 'scripts/Test-SessionHijack.ps1') -SkipBurst
+        """
+        result=subprocess.run(['pwsh','-NoProfile','-NonInteractive','-Command',script],
+            env={**os.environ,'LAB_ROOT':str(ROOT)},capture_output=True,text=True,timeout=30)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('Authorization=1', result.stdout)
+        self.assertIn('Throttled=0', result.stdout)
+        self.assertNotRegex(result.stdout+result.stderr, 'private-|Simulation Complete')
+
     def test_missing_query_extension_fails_before_writes(self):
         result=self.run_case('missing_extension')
         self.assertIn('az extension add --name log-analytics',result['error'])
@@ -138,7 +172,7 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('Optional identity lookup failed',result.stdout)
         self.assertIn('Simulation Complete',result.stdout)
-        self.assertNotIn('offline-test-token',result.stdout+result.stderr)
+        self.assertNotRegex(result.stdout+result.stderr,r'(?i)offline-test-token|get-access-token|authorization: bearer')
 
     def test_actual_query_variants_keep_exact_parity_and_source_arrival_gates(self):
         deploy=(ROOT/'scripts/Deploy-Lab.ps1').read_text(encoding='utf-8')
