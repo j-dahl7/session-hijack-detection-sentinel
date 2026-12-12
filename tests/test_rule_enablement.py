@@ -90,7 +90,7 @@ function global:az {
 
 function global:New-TemporaryFile {
     if ($env:RULE_STATE_SWITCHES -split ',' -contains 'WhatIf') { throw 'Preview attempted to create a temporary request file' }
-    $file = Microsoft.PowerShell.Utility\New-TemporaryFile
+    $file = Microsoft.PowerShell.Utility\New-TemporaryFile -Confirm:$false
     $global:TempFiles.Add($file.FullName)
     return $file
 }
@@ -150,13 +150,13 @@ class RuleEnablementContractTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not available")
 class RuleEnablementTests(unittest.TestCase):
-    def run_deploy(self, *switches, existing="none", echo="request"):
+    def run_deploy(self, *switches, existing="none", echo="request", answers=None):
         completed = subprocess.run(
-            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            ["pwsh", "-NoLogo", "-NoProfile", *([] if answers else ["-NonInteractive"]), "-Command", HARNESS],
             env={**os.environ, "RULE_STATE_DEPLOY_SCRIPT": str(DEPLOY_SCRIPT),
                  "RULE_STATE_SWITCHES": ",".join(switches), "RULE_STATE_EXISTING": existing,
                  "RULE_STATE_ECHO": echo, "RULE_STATE_NAMES": "|".join(RULE_NAMES)},
-            capture_output=True, text=True, timeout=60, check=False,
+            input=answers, capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
         result_lines = [line[7:] for line in completed.stdout.splitlines() if line.startswith("RESULT:")]
@@ -165,6 +165,13 @@ class RuleEnablementTests(unittest.TestCase):
         # Column alignment is presentation; compare the words.
         result["output"] = " ".join(result["output"].split())
         return result
+
+    def test_mixed_confirmations_return_partial_result(self):
+        result = self.run_deploy("Confirm", answers="y\nn\na\n")
+        self.assertIn("Partial Deployment", result["error"] or "", result)
+        self.assertIn(RULE_NAMES[1], result["error"])
+        self.assertEqual(len(result["puts"]), len(RULE_NAMES))
+        self.assertNotIn("Deployment complete!", result["output"])
 
     def rule_requests(self, result):
         return [(put["url"], json.loads(put["raw"])) for put in result["puts"] if "/alertRules/" in put["url"]]
