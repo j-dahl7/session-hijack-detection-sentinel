@@ -166,15 +166,17 @@ Deployment parameters are `-ResourceGroup`, `-WorkspaceName`,
 `Get-Help ./scripts/Deploy-Lab.ps1 -Parameter EnableRules` shows the switch and
 its disabled default. The helper accepts `-TenantId`, `-BurstCount` (default
 30, range 1–60), and `-SkipBurst`. The helper counts successes and classifies
-failures without printing response bodies. It stops a series on HTTP 401,
-403 or 429. Each required series needs at least one success.
+failures without printing response bodies. An HTTP 401, 403 or 429 stops the entire check,
+even after a successful request. Each required series needs at least one success.
 
 Rule 3 requires prior history and more than 20 successful non-interactive
 sign-ins in one hour, strictly above three times the preceding 167-hour
 average. The workbook shows fingerprint diversity across the selected
 period. Rule 4 requires a single recorded session in a four-hour bucket.
 A declined deployment or cleanup action returns a partial failure and
-identifies the resources left unchanged.
+identifies the resources left unchanged. Cleanup reads each target again after
+confirmation and checks for absence after deletion. If the platform still lists
+a target, verify completion and remaining resources before retrying.
 
 ## Validation Expectations
 
@@ -191,7 +193,7 @@ evidence; Rule 5 considers either side of the correlation, including a late
 revocation record. This avoids repeating unchanged day-old matches on every
 hourly run. New evidence can still update an existing group; this is not an
 exactly-once guarantee, and outages or irregular scheduling need independent
-replay and tenant validation. The 14-day and 7-day baselines remain intact.
+replay and tenant validation. Rule 1 compares the most recent day with the preceding 13 days.
 
 All rules retain nonempty immutable `UserId` in their output and map it to the
 Account `AadUserId`; alerts use `AlertPerResult` to avoid combining unrelated
@@ -216,7 +218,7 @@ rule.
 
 | Rule | Live telemetry actually required |
 |---|---|
-| Token Replay | Successful activity for the same user from a genuinely new IP or device relative to the query baseline |
+| Token Replay | Successful activity with a user, IP and device combination absent from the preceding 13-day baseline |
 | Impossible Travel | Successful sign-ins/token refreshes from geographically separated public IPs with usable locations and timestamps; a VPN or Cloud Shell may still resolve nearby or be normalized |
 | Non-Interactive Surge | Enough qualifying rows in `AADNonInteractiveUserSignInLogs` above the rule threshold/baseline, not merely repeated cached-token API calls |
 | Browser/OS Mismatch | The same recorded session with genuinely different browser/OS fingerprints in `DeviceDetail` |
@@ -254,9 +256,10 @@ the rule searches both tables on each side of the correlation. Review
 [the sign-in table schema](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/aadnoninteractiveusersigninlogs),
 and [CAE reporting boundaries](https://learn.microsoft.com/en-us/entra/identity/conditional-access/howto-continuous-access-evaluation-troubleshoot).
 
-The helper sends benign calls to Microsoft Graph and queries `api.ipify.org` to
-display the current public IP. Run it only with a dedicated low-privilege lab
-identity and review that external call for your environment.
+Use a dedicated low-privilege lab identity. The helper calls Microsoft Graph.
+It omits identity and public IP display by default. The optional `-ShowIdentity`
+switch displays the signed-in account. Only `-ShowPublicIP` contacts
+`api.ipify.org` and displays the address. Leave both off for recorded sessions.
 
 ## Troubleshooting
 
