@@ -460,18 +460,19 @@ AADNonInteractiveUserSignInLogs
 | extend City = tostring(LocDetails.city)
 | extend Country = tostring(LocDetails.countryOrRegion)
 | where isnotnull(Lat) and isnotnull(Lon)
-| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated)
-| sort by UserId asc, TimeGenerated asc
-| extend PrevLat = prev(Lat, 1), PrevLon = prev(Lon, 1), PrevTime = prev(TimeGenerated, 1), PrevUser = prev(UserId, 1), PrevArrivalTime = prev(ArrivalTime, 1), PrevCity = prev(City, 1), PrevCountry = prev(Country, 1)
+// Order by the sign-in time. TimeGenerated is when the record reached the workspace.
+| extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated), EventTime = coalesce(CreatedDateTime, TimeGenerated)
+| sort by UserId asc, EventTime asc
+| extend PrevLat = prev(Lat, 1), PrevLon = prev(Lon, 1), PrevTime = prev(EventTime, 1), PrevUser = prev(UserId, 1), PrevArrivalTime = prev(ArrivalTime, 1), PrevCity = prev(City, 1), PrevCountry = prev(Country, 1)
 | where UserId == PrevUser
 | where max_of(ArrivalTime, PrevArrivalTime) > ago(2h)
-| extend TimeDeltaHours = (TimeGenerated - PrevTime) / 1h
+| extend TimeDeltaHours = (EventTime - PrevTime) / 1h
 | where TimeDeltaHours >= 0
 | extend DistanceKm = geo_distance_2points(Lon, Lat, PrevLon, PrevLat) / 1000.0
 | extend Simultaneous = TimeDeltaHours == 0
 | extend SpeedKmH = iff(Simultaneous, real(null), DistanceKm / TimeDeltaHours)
 | where (Simultaneous or SpeedKmH > SpeedThresholdKmH) and DistanceKm > MinDistanceKm
-| project TimeGenerated, UserId, UserPrincipalName, FromCity = PrevCity, FromCountry = PrevCountry, ToCity = City, ToCountry = Country, DistanceKm = round(DistanceKm, 0), Simultaneous, TimeDeltaMinutes = round(TimeDeltaHours * 60, 1), SpeedKmH = round(SpeedKmH, 0), AppDisplayName, IPAddress
+| project TimeGenerated, PrevTime, EventTime, UserId, UserPrincipalName, FromCity = PrevCity, FromCountry = PrevCountry, ToCity = City, ToCountry = Country, DistanceKm = round(DistanceKm, 0), Simultaneous, TimeDeltaMinutes = round(TimeDeltaHours * 60, 1), SpeedKmH = round(SpeedKmH, 0), AppDisplayName, IPAddress
 "@
         tactics        = @("CredentialAccess", "InitialAccess")
         techniques     = @("T1539")
@@ -573,12 +574,12 @@ let RevokedGrants = union withsource=RevocationTable isfuzzy=true SigninLogs, AA
     | where TimeGenerated > ago(1d)
     | where tostring(ResultType) == "50173"
     | where isnotempty(UserId) and isnotempty(IPAddress)
-    | project RevocationArrival = coalesce(ingestion_time(), TimeGenerated), RevocationTime = TimeGenerated, UserId, RevokedUPN = UserPrincipalName, RevokedIP = IPAddress, RevocationTable;
+    | project RevocationArrival = coalesce(ingestion_time(), TimeGenerated), RevocationTime = coalesce(CreatedDateTime, TimeGenerated), UserId, RevokedUPN = UserPrincipalName, RevokedIP = IPAddress, RevocationTable;
 let SuccessfulAuth = union withsource=AuthTable isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
     | where TimeGenerated > ago(1d)
     | where tostring(ResultType) == "0"
     | where isnotempty(UserId) and isnotempty(IPAddress)
-    | project AuthArrival = coalesce(ingestion_time(), TimeGenerated), AuthTime = TimeGenerated, UserId, AuthUPN = UserPrincipalName, AuthIP = IPAddress, AppDisplayName, AuthTable;
+    | project AuthArrival = coalesce(ingestion_time(), TimeGenerated), AuthTime = coalesce(CreatedDateTime, TimeGenerated), UserId, AuthUPN = UserPrincipalName, AuthIP = IPAddress, AppDisplayName, AuthTable;
 RevokedGrants
 | join kind=inner (SuccessfulAuth) on UserId
 | where AuthTime > RevocationTime and AuthTime <= RevocationTime + CorrelationWindow

@@ -284,8 +284,9 @@ class ReviewRepairTests(unittest.TestCase):
             self.assertRegex(query,r'(LatestEvidence|max_of\([^\n]+\)) > ago\(2h\)')
         self.assertIn('maxif(ArrivalTime, IsUnfamiliar)',actual[0])
         self.assertIn('max_of(RevocationArrival, AuthArrival)',actual[4])
-        self.assertIn('(TimeGenerated - PrevTime) / 1h',actual[1])
+        self.assertIn('(EventTime - PrevTime) / 1h',actual[1])
         self.assertIn('Simultaneous or SpeedKmH',actual[1])
+        self.assertEqual(actual[4].count('Time = coalesce(CreatedDateTime, TimeGenerated)'),2)
 
 
 if __name__=='__main__': unittest.main()
