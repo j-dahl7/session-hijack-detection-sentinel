@@ -115,7 +115,7 @@
         "version": "KqlItem/1.0",
         "query": "AADNonInteractiveUserSignInLogs\n| where TimeGenerated {TimeRange}\n| where ResultType == \"0\"\n| extend OS = tostring(parse_json(DeviceDetail).operatingSystem)\n| extend Browser = tostring(parse_json(DeviceDetail).browser)\n| where isnotempty(OS) and isnotempty(Browser)\n| extend Fingerprint = strcat(OS, \" | \", Browser)\n| where isnotempty(UserId)\n| summarize\n    UserNames = make_set(UserPrincipalName, 10),\n    DistinctFingerprints = dcount(Fingerprint),\n    Fingerprints = make_set(Fingerprint, 10),\n    DistinctIPs = dcount(IPAddress),\n    Events = count()\n    by UserId\n| where DistinctFingerprints >= 3\n| sort by DistinctFingerprints desc",
         "size": 1,
-        "title": "Browser and OS diversity across sessions (Rule 4 requires one session in a four-hour bucket)",
+        "title": "Browser and OS diversity across sessions (Rule 4 checks one session in a rolling four-hour window)",
         "queryType": 0,
         "visualization": "table"
       },
