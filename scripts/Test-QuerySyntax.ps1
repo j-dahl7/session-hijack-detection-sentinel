@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$KustoAssembly)
 $ErrorActionPreference = 'Stop'
 Add-Type -Path $KustoAssembly
-$schema = '(TimeGenerated:datetime,UserId:string,UserPrincipalName:string,IPAddress:string,DeviceDetail:dynamic,LocationDetails:dynamic,ResultType:string,SessionId:string,AppDisplayName:string)'
+$schema = '(TimeGenerated:datetime,CreatedDateTime:datetime,UserId:string,UserPrincipalName:string,IPAddress:string,DeviceDetail:dynamic,LocationDetails:dynamic,ResultType:string,SessionId:string,AppDisplayName:string)'
 $tables = foreach ($name in @('SigninLogs','AADNonInteractiveUserSignInLogs')) {
     [Kusto.Language.Symbols.TableSymbol]::new($name, $schema, 'Synthetic documented sign-in schema')
 }

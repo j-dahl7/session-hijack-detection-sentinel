@@ -192,8 +192,8 @@ query period covers the full history for each window. Only the latest
 matching window per user is returned.
 
 Rule 4 requires at least three browser and OS combinations for one user and
-recorded session in a rolling four-hour window. Each distinct event time
-can end a window. The latest matching window per user and session wins.
+recorded session in a rolling four-hour window. Each distinct
+`TimeGenerated`, the time at which a record reached the workspace, can end a window. The latest matching window per user and session wins.
 The workbook shows diversity over its full selected period. Review query
 cost and normal client diversity in your workspace before enabling this rule.
 
@@ -318,4 +318,4 @@ workspace, IDs, and ownership markers shown.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
