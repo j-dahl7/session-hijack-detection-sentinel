@@ -460,7 +460,7 @@ AADNonInteractiveUserSignInLogs
 | extend City = tostring(LocDetails.city)
 | extend Country = tostring(LocDetails.countryOrRegion)
 | where isnotnull(Lat) and isnotnull(Lon)
-// Order by the sign-in time. TimeGenerated is when the record reached the workspace.
+// Order by the sign-in time. Microsoft Entra says TimeGenerated on a sign-in record might not match the time of the sign-in.
 | extend ArrivalTime = coalesce(ingestion_time(), TimeGenerated), EventTime = coalesce(CreatedDateTime, TimeGenerated)
 | sort by UserId asc, EventTime asc
 | extend PrevLat = prev(Lat, 1), PrevLon = prev(Lon, 1), PrevTime = prev(EventTime, 1), PrevUser = prev(UserId, 1), PrevArrivalTime = prev(ArrivalTime, 1), PrevCity = prev(City, 1), PrevCountry = prev(Country, 1)
